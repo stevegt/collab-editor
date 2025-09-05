@@ -1,0 +1,53 @@
+fix line number toggle
+
+When calling toggleLineNumbers(), is line numbers are currently
+enabled, they don't actually go away; figure out why and fix it.
+
+Research the lineNumbers extension from CodeMirror 6 to see how
+it is supposed to be enabled and disabled.
+
+Sysmsg: 
+  You are an expert Go programmer. Please make the requested changes
+  to the given code or documentation. Please verify that the code
+  compiles and runs without errors -- do not hallucinate library
+  methods, structs, or functions that do not exist. Do not quote or
+  escape single backticks in the code -- Go uses backticks for raw
+  string literals.  Do not remove or alter comments unless they are
+  incorrect or misleading.
+In: 
+    index.html
+    model/doc.js
+    model/log.js
+    public/assets/index-B5Qt9EMX.js
+    public/public/index.html
+    public/service-worker.js
+    public/style_bu.css
+    public/wasm/rust_wasm.js
+    src/app.js
+    src/export/handlers.js
+    src/main.js
+    src/menu-system.js
+    src/setup/documentCopy.js
+    src/setup/editorSetup.js
+    src/setup/userSetup.js
+    src/setup/yjsSetup.js
+    src/ui/cursorWidget.js
+    src/ui/documentStats.js
+    src/ui/logging.js
+    src/ui/remoteCursorPlugin.js
+    src/ui/typingIndicator.js
+    src/ui/userList.js
+    src/utils/timeUtils.js
+    src/wasm/initWasm.js
+    state/awareness.js
+    style.css
+    tests/e2e/collaboration/multi-user.spec.js
+    tests/e2e/core/basic.spec.js
+    tests/e2e/core/keyboard-shortcuts.spec.js
+    tests/e2e/core/menu-system.spec.js
+    tests/e2e/core/wasm-features.spec.js
+    tests/e2e/security/xss-prevention.spec.js
+Out:
+    index.html
+    src/setup/editorSetup.js
+    style.css

@@ -305,9 +305,9 @@ html, body {
 }
 
 /* 
- * FIXED: Line Number Gutter Styles 
- * These styles work with CodeMirror's native line numbers
- * instead of conflicting with them
+ * FIXED: Improved Line Number Gutter Styles 
+ * These styles work exclusively with the compartment-managed line numbers
+ * and avoid conflicts with any other line number implementations
  */
 .cm-gutters {
   background: #f8f9fa;
@@ -317,17 +317,45 @@ html, body {
   color: #5f6368;
   padding-right: 8px;
   user-select: none;
+  min-width: 40px; /* Ensure minimum width even when line numbers are hidden */
+}
+
+.cm-lineNumbers {
+  min-width: 32px; /* Consistent width for line numbers */
 }
 
 .cm-lineNumbers .cm-gutterElement {
-  padding: 0 8px 0 0;
+  padding: 0 8px 0 4px;
   text-align: right;
-  min-width: 32px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums; /* Ensure consistent number spacing */
 }
 
-/* Adjust content margin when line numbers are enabled */
+/* When line numbers are disabled, hide the gutter completely */
+.cm-editor:not(:has(.cm-lineNumbers)) .cm-gutters {
+  display: none;
+}
+
+/* Adjust content margin dynamically based on line number visibility */
 .cm-editor:has(.cm-lineNumbers) .cm-content {
-  margin-left: 0; /* Let CodeMirror handle the spacing */
+  margin-left: 0; /* Let CodeMirror handle the spacing when line numbers are present */
+}
+
+.cm-editor:not(:has(.cm-lineNumbers)) .cm-content {
+  padding-left: 24px; /* Add padding when line numbers are hidden */
+}
+
+/* Hover effect for line numbers */
+.cm-lineNumbers .cm-gutterElement:hover {
+  background: rgba(26, 115, 232, 0.1);
+  cursor: pointer;
+}
+
+/* Active line number highlighting */
+.cm-lineNumbers .cm-gutterElement.cm-activeLineGutter {
+  background: rgba(26, 115, 232, 0.15);
+  color: #1a73e8;
+  font-weight: 500;
 }
 
 /* Markdown Preview Styles */
@@ -466,7 +494,7 @@ html, body {
   position: fixed;
   top: 70px;
   right: 20px;
-  background: #4caf50;
+  background: #4caf50;  
   color: white;
   padding: 12px 20px;
   border-radius: 4px;
@@ -504,6 +532,20 @@ html, body {
   pointer-events: none;
 }
 
+/* Line Number Toggle Animations */
+.cm-gutters {
+  transition: opacity 0.2s ease, width 0.2s ease;
+}
+
+.cm-editor.line-numbers-hiding .cm-gutters {
+  opacity: 0;
+  width: 0;
+}
+
+.cm-editor.line-numbers-showing .cm-gutters {
+  opacity: 1;
+}
+
 /* Responsive Design */
 @media (max-width: 768px) {
   .cm-content {
@@ -529,4 +571,15 @@ html, body {
     top: 160px !important;
     height: calc(100vh - 160px) !important;
   }
+  
+  /* On mobile, adjust line number gutter size */
+  .cm-lineNumbers {
+    min-width: 24px;
+  }
+  
+  .cm-lineNumbers .cm-gutterElement {
+    padding: 0 4px 0 2px;
+    font-size: 11px;
+  }
 }
+
