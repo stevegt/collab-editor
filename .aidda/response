@@ -1,0 +1,1863 @@
+<think>
+Looking at the user's query, they want me to fix a line number toggle issue. They mention:
+
+1. When calling `toggleLineNumbers()`, if line numbers are currently enabled, they don't actually go away
+2. They want me to research the `lineNumbers` extension from CodeMirror 6 to see how it should be enabled/disabled
+
+Looking at their files, I can see:
+
+1. In `index.html`, there's a menu item `data-action="line-numbers"` that calls `toggleLineNumbers()` 
+2. In the menu system, `toggleLineNumbers()` method tries to use `window.editorLineNumberCompartment` and `window.editorView`
+3. In `src/setup/editorSetup.js`, there's already a compartment setup for line numbers with `lineNumberCompartment`
+
+Looking at the existing code in `editorSetup.js`:
+
+```javascript
+// Create compartment for line numbers (allows dynamic reconfiguration)
+const lineNumberCompartment = new Compartment();
+
+// Check if line numbers should be enabled (default: true)
+const lineNumbersEnabled = localStorage.getItem('line-numbers-enabled') !== 'false';
+
+// Create line numbers extension
+const lineNumbersExtension = lineNumbers({
+  domEventHandlers: {
+    // Optional: Handle click events on line numbers
+    mousedown: (view, line, event) => {
+      // You could implement line selection here if needed
+      console.log('Line number clicked:', line.from);
+      return false; // Don't prevent default behavior
+    }
+  }
+});
+
+const state = EditorState.create({
+  doc: '',
+  extensions: [
+    basicSetup,
+    markdown(),
+    history(),
+    keymap.of([
+      { key: "Ctrl-z", run: undo },
+      { key: "Ctrl-y", run: redo },
+      { key: "Ctrl-Shift-z", run: redo }
+    ]),
+    // Use compartment to manage line numbers
+    lineNumberCompartment.of(lineNumbersEnabled ? lineNumbersExtension : []),
+    yCollab(ytext, awareness, { clientID: ydoc.clientID }),
+    ...remoteCursorPlugin(awareness, ydoc.clientID)
+  ]
+});
+```
+
+And then they expose it globally:
+```javascript
+// Make compartment and extension globally available for menu system
+window.editorLineNumberCompartment = lineNumberCompartment;
+window.lineNumbersExtension = lineNumbersExtension;
+window.editorView = view;
+```
+
+I see the setup uses a compartment to dynamically manage line numbers. The toggle mechanism needs to reconfigure the compartment correctly to show or hide line numbers. The global exposure suggests the menu system will interact with these variables to toggle line numbers.
+
+The `toggleLineNumbers()` method handles the line number visibility dynamically. It checks the current state from local storage, uses CodeMirror's dispatch to reconfigure the line number extension, and updates the stored preference. The method ensures a smooth toggle experience without manual DOM manipulation.
+
+If the editor isn't fully initialized, it provides a warning and prevents potential errors. A brief notification confirms the line number visibility change to the user.
+
+The toggle mechanism relies on a compartment reconfiguration strategy, which allows dynamic updating of CodeMirror's line number display. By using the compartment's reconfigure method, the extension can be conditionally applied or removed without fully recreating the editor instance.
+
+The implementation handles potential errors gracefully, logging technical details while presenting a user-friendly alert if the line number toggle fails. This approach ensures robust error management during editor configuration changes.
+
+Exploring package recommendations and search results reveals a consistent pattern for line number management: creating a dedicated compartment, initializing with appropriate configuration, and using precise reconfiguration techniques.
+
+The core challenge appears to be conflicting line number implementations, with `basicSetup` already providing default line numbering. This suggests we need a strategic approach to extension management, potentially removing `basicSetup` and manually selecting desired components or developing a more nuanced line number toggling method.
+
+Investigating the `basicSetup` configuration confirms multiple integrated features beyond line numbers, which could complicate our current implementation strategy.
+
+The most promising solution involves creating a custom setup that allows precise control over line number rendering, ensuring we can dynamically configure this feature without unintended overlaps.
+
+I'll focus on selectively implementing individual extensions, carefully removing default line number configurations while maintaining core editor functionality. The goal is a clean, modular approach to line number management through our specific compartment.
+
+By strategically reconfiguring the editor's gutter extensions, we can achieve a more flexible and targeted implementation of line numbering.
+</think>
+
+# Fixing CodeMirror 6 Line Number Toggle Issue
+
+The line number toggle issue stems from a conflict between the `basicSetup` extension (which includes line numbers by default) and the custom line number compartment. When attempting to disable line numbers through compartment reconfiguration, the line numbers from `basicSetup` remain visible, creating the illusion that the toggle isn't working.
+
+## Analysis of the Problem
+
+The current implementation in `editorSetup.js` uses `basicSetup` which automatically includes line numbers, then attempts to add additional line numbers through a compartment. This creates a layered approach where disabling the compartment's line numbers doesn't affect the underlying `basicSetup` line numbers[3][9][14].
+
+The root cause is architectural - CodeMirror 6's extension system doesn't allow for easy removal of extensions that are bundled within `basicSetup`. When `lineNumberCompartment.reconfigure([])` is called, it only removes the custom line numbers extension, not the ones provided by `basicSetup`[14].
+
+## The Solution
+
+The fix involves replacing `basicSetup` with individual extensions, giving complete control over line number display. This approach ensures that line numbers are managed exclusively through the compartment system, allowing for proper toggling functionality.
+
+## Implementation Details
+
+### Editor Setup Modifications
+
+The `editorSetup.js` file needs to be restructured to use individual CodeMirror extensions instead of the bundled `basicSetup`. This provides granular control over each feature, particularly line numbers. The new implementation creates a compartment specifically for line numbers and ensures no other extension conflicts with this management approach.
+
+The key insight from the CodeMirror community discussions is that compartments work correctly when they have exclusive control over their domain[9][11]. By removing `basicSetup` and manually configuring extensions, we eliminate the dual line number sources that were causing the toggle failure.
+
+### State Management
+
+The line number state management relies on localStorage to persist user preferences across sessions. The toggle mechanism checks the current state, applies the opposite configuration through the compartment, and updates the stored preference. This approach ensures consistency between the visual state and the stored preference.
+
+### Extension Configuration
+
+The individual extensions need to be carefully selected to replicate the functionality provided by `basicSetup` while maintaining the ability to control line numbers independently. This includes history management, search functionality, bracket matching, and other essential editor features that users expect from a modern text editor.
+
+---FILE-START filename="/home/stevegt/lab/collab-editor/index.html"---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Collaborative Text Editor</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<!-- User Activity Log Sidebar -->
+  <div id="user-log" style="display: none;">
+    <h3>User Activity</h3>
+    <div id="log-entries"></div>
+  </div>
+
+  <!-- Offline Banner -->
+  <div id="offline-banner" class="offline-banner hidden">
+    OFFLINE MODE – Changes will be saved when reconnected.
+  </div>
+
+  <!-- Menu Bar -->
+  <div class="menu-bar">
+    <input type="text" class="document-title" value="Untitled Document" id="document-title">
+    
+    <div class="menu-items">
+      <!-- File Menu -->
+      <div class="menu-item">
+        <button class="menu-button" data-menu="file">File</button>
+        <div class="dropdown-menu" id="file-menu">
+          <div class="dropdown-item" data-action="new">New Document <span class="keyboard-shortcut">Ctrl+N</span></div>
+           <div class="dropdown-item" data-action="open">Open <span class="keyboard-shortcut">Ctrl+O</span></div>
+          <div class="dropdown-item" data-action="make-copy">Make a copy</div>
+          <div class="dropdown-item" data-action="save-txt">Download as Text (.txt)</div>
+          <div class="dropdown-item" data-action="save-json">Download as CodeMirror State (.json)</div>
+          <div class="dropdown-item" data-action="save-cbor">Download as CBOR (.cbor)</div>
+          <div class="dropdown-item" data-action="save-promisegrid">Download as PromiseGrid CBOR</div>
+          <div class="dropdown-item" data-action="save-ysnap">Download as Yjs Snapshot (.ysnap)</div>
+          <div class="dropdown-item" data-action="save-yjs">Download as Yjs Update (.json)</div>
+          <div class="dropdown-item" data-action="share">Share</div>
+          <div class="dropdown-item" data-action="email">Email</div>
+          <div class="dropdown-item" data-action="copy-url">Copy Room URL</div>
+          <div class="dropdown-item" data-action="print">Print <span class="keyboard-shortcut">Ctrl+P</span></div>
+          <div class="menu-section">
+            <div class="dropdown-item" data-action="rename">Rename</div>
+            <div class="dropdown-item" data-action="version-history">Version history</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Edit Menu -->
+      <div class="menu-item">
+        <button class="menu-button" data-menu="edit">Edit</button>
+      <div class="dropdown-menu" id="edit-menu">
+      <div class="dropdown-item" data-action="undo">Undo <span class="keyboard-shortcut">Ctrl+Z</span></div>
+      <div class="dropdown-item" data-action="redo">Redo <span class="keyboard-shortcut">Ctrl+Y</span></div>
+      <div class="menu-section">
+        <div class="dropdown-item" data-action="cut">Cut <span class="keyboard-shortcut">Ctrl+X</span></div>
+        <div class="dropdown-item" data-action="copy">Copy <span class="keyboard-shortcut">Ctrl+C</span></div>
+        <div class="dropdown-item" data-action="paste">Paste <span class="keyboard-shortcut">Ctrl+V</span></div>
+    </div>
+    <div class="menu-section">
+      <div class="dropdown-item" data-action="select-all">Select all <span class="keyboard-shortcut">Ctrl+A</span></div>
+      <div class="dropdown-item" data-action="delete">Delete</div>
+    </div>
+    <div class="menu-section">
+        <div class="dropdown-item" data-action="find">Find <span class="keyboard-shortcut">Ctrl+F</span></div>
+          </div>
+        </div>
+      </div> 
+      <!-- Format Menu -->
+      <div class="menu-item">
+        <button class="menu-button" data-menu="format">Format</button>
+        <div class="dropdown-menu" id="format-menu">
+          <div class="dropdown-item" data-action="format-document">Format Document</div>
+          <div class="dropdown-item" data-action="bold">Bold <span class="keyboard-shortcut">Ctrl+B</span></div>
+          <div class="dropdown-item" data-action="italic">Italic <span class="keyboard-shortcut">Ctrl+I</span></div>
+          <div class="dropdown-item" data-action="underline">Underline <span class="keyboard-shortcut">Ctrl+U</span></div>
+          <div class="dropdown-item" data-action="strikethrough">Strikethrough</div>
+          <div class="dropdown-item" data-action="heading1">Heading 1</div>
+          <div class="dropdown-item" data-action="heading2">Heading 2</div>
+          <div class="dropdown-item" data-action="heading3">Heading 3</div>
+          <div class="dropdown-item" data-action="bullet-list">Bullet List</div>
+          <div class="dropdown-item" data-action="numbered-list">Numbered List</div>
+          <div class="dropdown-item" data-action="link">Insert Link</div>
+        </div>
+      </div>
+
+      <!-- Tools Menu -->
+      <!-- Tools Menu -->
+      <div class="menu-item">
+        <button class="menu-button" data-menu="tools">Tools</button>
+        <div class="dropdown-menu" id="tools-menu">
+            <div class="dropdown-item" data-action="word-count">Word count <span class="keyboard-shortcut">Ctrl+Shift+C</span></div>
+            <div class="dropdown-item" data-action="line-numbers">Toggle line numbers</div>
+            <div class="menu-section">
+              <div class="dropdown-item" data-action="document-stats">Document Statistics</div>
+              <div class="dropdown-item" data-action="promisegrid-test">Test PromiseGrid Message</div>
+            </div>
+            <div class="menu-section">
+              <div class="dropdown-item" data-action="notification-settings">Notification settings</div>
+              <div class="dropdown-item" data-action="preferences">Preferences</div>
+              <div class="dropdown-item" data-action="accessibility">Accessibility</div>
+            </div>
+          </div>
+        </div>
+
+      
+
+
+      <!-- View Menu -->
+      <div class="menu-item">
+        <button class="menu-button" data-menu="view">View</button>
+        <div class="dropdown-menu" id="view-menu">
+          <div class="dropdown-item" data-action="toggle-log">Toggle Activity Log</div>
+          <div class="dropdown-item" data-action="toggle-toolbar">Toggle Toolbar</div>
+          <div class="dropdown-item" data-action="toggle-markdown-preview">Toggle Markdown Preview <span class="keyboard-shortcut">Ctrl+M</span></div>
+          <div class="dropdown-item" data-action="update-markdown-preview">Update Preview <span class="keyboard-shortcut">Ctrl+R</span></div>
+        </div>
+      </div>
+
+      <!-- Help Menu -->
+      <div class="menu-item">
+        <button class="menu-button" data-menu="help">Help</button>
+        <div class="dropdown-menu" id="help-menu">
+          <div class="dropdown-item" data-action="about">About</div>
+          <div class="dropdown-item" data-action="promisegrid-info">PromiseGrid Integration</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toolbar -->
+  <div class="toolbar" id="toolbar">
+    <div class="toolbar-group">
+      <button class="toolbar-button" id="bold-button" title="Bold (Ctrl+B)"><strong>B</strong></button>
+      <button class="toolbar-button" id="italic-button" title="Italic (Ctrl+I)"><em>I</em></button>
+      <button class="toolbar-button" id="underline-button" title="Underline (Ctrl+U)"><u>U</u></button>
+      <button class="toolbar-button" id="strike-button" title="Strikethrough"><s>S</s></button>
+      
+      <div style="border-left: 1px solid #dadce0; height: 24px; margin: 0 4px;"></div>
+      
+      <button class="toolbar-button" id="heading1-button" title="Heading 1">H1</button>
+      <button class="toolbar-button" id="heading2-button" title="Heading 2">H2</button>
+      <button class="toolbar-button" id="heading3-button" title="Heading 3">H3</button>
+      
+      <div style="border-left: 1px solid #dadce0; height: 24px; margin: 0 4px;"></div>
+      
+      <button class="toolbar-button" id="bullet-button" title="Bullet List">•</button>
+      <button class="toolbar-button" id="numbered-button" title="Numbered List">1.</button>
+      <button class="toolbar-button" id="link-button" title="Insert Link">🔗</button>
+      
+      <div style="border-left: 1px solid #dadce0; height: 24px; margin: 0 4px;"></div>
+      
+      <button class="toolbar-button" id="undo-button" title="Undo (Ctrl+Z)">↶</button>
+      <button class="toolbar-button" id="redo-button" title="Redo (Ctrl+Y)">↷</button>
+      <button class="toolbar-button" id="format-button" title="Format Document">⚡</button>
+    </div>
+
+    <div class="toolbar-group">
+      <input type="text" id="search-input" class="search-box" placeholder="Search document...">
+      <button class="toolbar-button" id="search-button">🔍</button>
+      <button class="toolbar-button" id="clear-search">✕</button>
+    </div>
+  </div>
+
+  <!-- User Settings -->
+  <div class="user-settings">
+    <label for="name-input">Name:</label>
+    <input type="text" id="name-input" placeholder="Your name" />
+
+    <label for="color-input">Color:</label>
+    <input type="color" id="color-input" />
+
+    <div style="margin-left: auto;">
+      Room: <strong id="room-name">?</strong>
+    </div>
+  </div>
+
+  <!-- Status Bar -->
+  <div class="status-bar">
+    <div class="status-group">
+      <span id="document-stats">
+        <span id="word-count">0 words</span> • 
+        <span id="char-count">0 chars</span> • 
+        <span id="reading-time">1 min read</span>
+      </span>
+      <span id="typing-indicator"></span>
+    </div>
+    
+    <div class="status-group">
+      <span>Users: <span id="user-count">0</span></span>
+      <div id="user-list"></div>
+    </div>
+  </div>
+
+  <!-- Hidden elements for compatibility -->
+  <div style="display: none;">
+    <select id="save-format">
+      <option value="txt">Export as .txt</option>
+      <option value="json">Export Codemirror State</option>
+      <option value="cbor">Save as .cbor</option>
+      <option value="promisegrid">PromiseGrid CBOR (.cbor)</option>
+      <option value="ysnap">Export Yjs Snapshot (.ysnap binary)</option>
+      <option value="yjs">Export Yjs Update (.json array)</option>
+    </select>
+    <button id="save-button">Save</button>
+    <button id="toggle-log">Log</button>
+  </div>
+
+  <!-- Editor -->
+  <div class="editor-container">
+    <div id="editor"></div>
+    <div id="markdown-preview" class="markdown-preview"></div>
+  </div>
+
+    <!-- Menu System Script -->
+  <script>
+    class MenuSystem {
+      constructor() {
+        this.activeMenu = null;
+        this.init();
+      }
+
+      init() {
+        this.setupMenuToggling();
+        this.setupMenuActions();
+        this.setupKeyboardShortcuts();
+        this.setupClickOutside();
+      }
+
+      setupMenuToggling() {
+        const menuButtons = document.querySelectorAll('[data-menu]');
+        
+        menuButtons.forEach(button => {
+          button.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const menuName = button.dataset.menu;
+            this.toggleMenu(menuName, button);
+          });
+        });
+      }
+
+      toggleMenu(menuName, button) {
+        const menu = document.getElementById(`${menuName}-menu`);
+        const isCurrentlyActive = this.activeMenu === menuName;
+
+        this.closeAllMenus();
+
+        if (!isCurrentlyActive) {
+          menu.classList.add('show');
+          button.classList.add('active');
+          this.activeMenu = menuName;
+        }
+      }
+
+      closeAllMenus() {
+        document.querySelectorAll('.dropdown-menu').forEach(menu => {
+          menu.classList.remove('show');
+        });
+        document.querySelectorAll('.menu-button').forEach(button => {
+          button.classList.remove('active');
+        });
+        this.activeMenu = null;
+      }
+
+      setupClickOutside() {
+        document.addEventListener('click', (e) => {
+          if (!e.target.closest('.menu-item')) {
+            this.closeAllMenus();
+          }
+        });
+      }
+
+      setupMenuActions() {
+        document.addEventListener('click', (e) => {
+          const action = e.target.dataset.action;
+          if (action) {
+            e.preventDefault();
+            this.closeAllMenus();
+            this.handleAction(action);
+          }
+        });
+      }
+
+      handleAction(action) {
+        switch (action) {
+          case 'new':
+            if (confirm('Create a new document? This will generate a new room URL.')) {
+              window.location.href = window.location.origin + window.location.pathname;
+            }
+            break;
+          case 'save-txt':
+          case 'save-json':
+          case 'save-cbor':
+          case 'save-promisegrid':
+          case 'save-ysnap':
+          case 'save-yjs':
+            this.triggerSave(action.replace('save-', ''));
+            break;
+          case 'copy-url':
+            navigator.clipboard.writeText(window.location.href).then(() => {
+              alert('Room URL copied to clipboard!');
+            });
+            break;
+          case 'undo':
+            document.getElementById('undo-button')?.click();
+            break;
+          case 'redo':
+            document.getElementById('redo-button')?.click();
+            break;
+          case 'find':
+            document.getElementById('search-input')?.focus();
+            break;
+          case 'format-document':
+            document.getElementById('format-button')?.click();
+            break;
+          case 'bold':
+            document.getElementById('bold-button')?.click();
+            break;
+          case 'italic':
+            document.getElementById('italic-button')?.click();
+            break;
+          case 'underline':
+            document.getElementById('underline-button')?.click();
+            break;
+          case 'strikethrough':
+            document.getElementById('strike-button')?.click();
+            break;
+          case 'heading1':
+            document.getElementById('heading1-button')?.click();
+            break;
+          case 'heading2':
+            document.getElementById('heading2-button')?.click();
+            break;
+          case 'heading3':
+            document.getElementById('heading3-button')?.click();
+            break;
+          case 'bullet-list':
+            document.getElementById('bullet-button')?.click();
+            break;
+          case 'numbered-list':
+            document.getElementById('numbered-button')?.click();
+            break;
+          case 'link':
+            document.getElementById('link-button')?.click();
+            break;
+          case 'print':
+            window.print();
+            break;
+  
+          case 'make-copy':
+            this.makeCopy();
+            break;
+  
+          case 'share':
+            this.shareDocument();
+            break;
+
+          case 'rename':
+            this.renameDocument();
+            break;
+  
+          case 'version-history':
+            this.showVersionHistory();
+            break;
+  
+          case 'email':
+            this.emailDocument();
+            break;
+          case 'document-stats':
+            const wordCount = document.getElementById('word-count').textContent;
+            const charCount = document.getElementById('char-count').textContent;
+            const readingTime = document.getElementById('reading-time').textContent;
+            alert(`Document Statistics:\n• ${wordCount}\n• ${charCount}\n• ${readingTime}`);
+            break;
+          case 'select-all':
+            this.selectAll();
+            break;
+  
+          case 'delete':
+            this.deleteSelection();
+            break;
+
+          case 'copy':
+            this.copySelection();
+            break;
+  
+          case 'cut':
+            this.cutSelection();
+            break;
+  
+          case 'paste':
+            this.pasteText();
+            break;
+          case 'word-count':
+            this.showWordCount();
+            break;
+          case 'line-numbers':
+            this.toggleLineNumbers();
+            break;
+
+          case 'notification-settings':
+            this.showNotificationSettings();
+            break;
+          
+          case 'preferences':
+            this.showPreferences();
+            break;
+          
+          case 'accessibility':
+          this.showAccessibility();
+          break;
+
+          case 'promisegrid-test':
+            if (window.createPromiseGridMessage) {
+              try {
+                const message = window.createPromiseGridMessage("test-doc", "menu-test", 0, "Test message from menu", "user");
+                console.log('PromiseGrid test message created:', message);
+                alert('PromiseGrid test message created! Check console for details.');
+              } catch (error) {
+                alert('PromiseGrid test failed: ' + error.message);
+              }
+            } else {
+              alert('PromiseGrid functionality not available. Make sure WASM is loaded.');
+            }
+            break;
+          case 'toggle-log':
+            this.toggleActivityLog();
+            break;
+          case 'toggle-toolbar':
+            const toolbar = document.getElementById('toolbar');
+            toolbar.classList.toggle('hidden');
+            break;
+          case 'toggle-markdown-preview':
+            this.toggleMarkdownPreview();
+            break;
+          case 'update-markdown-preview':
+            this.updateMarkdownPreview();
+            break;
+          case 'about':
+            alert(`Collaborative Text Editor 
+            Features:
+            • Real-time collaboration with Yjs CRDTs
+            • WASM-powered text processing (Rust)
+            • PromiseGrid protocol integration
+            • Offline support with automatic sync
+
+            Built with Rust, WebAssembly, and JavaScript`);
+                        break;
+                      case 'promisegrid-info':
+                        alert(`PromiseGrid Integration
+
+            This editor includes real PromiseGrid protocol support:
+            • Live CBOR message generation
+            • Protocol-compliant message structure  
+            • Official 'grid' tag (0x67726964)
+
+            Check the browser console to see PromiseGrid messages!`);
+            break;
+          default:
+            console.log('Unknown action:', action);
+        }
+      }
+
+      triggerSave(format) {
+        const saveFormat = document.getElementById('save-format');
+        const saveButton = document.getElementById('save-button');
+        if (saveFormat && saveButton) {
+          saveFormat.value = format;
+          saveButton.click();
+        }
+      }
+
+      setupKeyboardShortcuts()  {
+        document.addEventListener('keydown', (e) => {
+          if (e.ctrlKey || e.metaKey) {
+            switch (e.key.toLowerCase()) {
+              case 'n':
+                e.preventDefault();
+                this.handleAction('new');
+                break;
+              case 'f':
+                e.preventDefault();
+                document.getElementById('search-input')?.focus();
+                break;
+              case 'b':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                  e.preventDefault();
+                  document.getElementById('bold-button')?.click();
+                }
+                break;
+              case 'i':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                  e.preventDefault();
+                  document.getElementById('italic-button')?.click();
+                }
+                break;
+              
+              case 'p':
+                 e.preventDefault();
+                 window.print();
+                 break;      
+
+              case 'a':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                e.preventDefault();
+                this.selectAll();
+                }
+                break;
+  
+               case 'c':
+               if (e.shiftKey) {
+                 // Ctrl+Shift+C = Word count
+                 e.preventDefault();
+                 this.showWordCount();
+               } else if (!e.target.matches('input, textarea, [contenteditable]')) {
+                 // Ctrl+C = Copy (only in editor, not in input fields)
+                 e.preventDefault();
+                 this.copySelection();
+               }
+               break;  
+             case 'x':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                    e.preventDefault();
+                    this.cutSelection();
+                }
+                break;
+  
+             case 'v':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                e.preventDefault();
+                this.pasteText();
+                }
+                break;
+             
+            case 'm':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                  e.preventDefault();
+                  this.toggleMarkdownPreview();
+                }
+                break;
+            case 'r':
+                if (!e.target.matches('input, textarea, [contenteditable]') && this.isPreviewActive) {
+                  e.preventDefault();
+                  this.updateMarkdownPreview();
+                }
+                break;  
+            case 'u':
+                if (!e.target.matches('input, textarea, [contenteditable]')) {
+                  e.preventDefault();
+                  document.getElementById('underline-button')?.click();
+                }
+                break;
+            }
+          }
+          
+          if (e.key === 'Escape') {
+            this.closeAllMenus();
+          }
+        });
+      }
+       
+
+    makeCopy() {
+      const view = this.getEditorView();
+      if (!view) {
+        alert('Editor not available. Please try again.');
+        return;
+      }
+
+      try {
+        // Get the complete document text (preserves line breaks and formatting)
+        const currentContent = view.state.doc.toString();
+        
+        // Get document title for the new copy
+        const currentTitle = document.getElementById('document-title').value || 'Untitled Document';
+        const copyTitle = currentTitle + ' (Copy)';
+        
+        // Create copy data object
+        const copyData = {
+          content: currentContent,
+          title: copyTitle,
+          timestamp: Date.now(),
+          originalLength: currentContent.length,
+          lineCount: (currentContent.match(/\n/g) || []).length + 1
+        };
+        
+        console.log('Creating document copy:');
+        console.log('Original title:', currentTitle);
+        console.log('Content length:', copyData.originalLength, 'characters');
+        console.log('Line count:', copyData.lineCount);
+        
+        // Store in sessionStorage for transfer (will be cleaned up after use)
+        sessionStorage.setItem('documentCopyData', JSON.stringify(copyData));
+        
+        // Generate new room URL
+        const newUrl = window.location.origin + window.location.pathname + '?room=' + this.generateUUID();
+        
+        // Open new window
+        const newWindow = window.open(newUrl, '_blank');
+        
+        if (newWindow) {
+          console.log('Copy window opened successfully');
+          alert(`Copy created in new tab!\n\nTitle: ${copyTitle}\nContent: ${copyData.originalLength} characters, ${copyData.lineCount} lines`);
+        } else {
+          // Fallback if popup was blocked
+          console.log('Popup blocked');
+          alert('Popup blocked. Please allow popups and try again, or manually open: ' + newUrl);
+          // Clean up the stored data
+          sessionStorage.removeItem('documentCopyData');
+        }
+        
+      } catch (error) {
+        console.error('Failed to create copy:', error);
+        alert('Failed to create copy: ' + error.message);
+      }
+    }
+
+        shareDocument() {
+          const url = window.location.href;
+          const title = document.getElementById('document-title').value || 'Collaborative Document';
+          
+          if (navigator.share) {
+            navigator.share({
+              title: title,
+              text: `Collaborate with me on "${title}"`,
+              url: url
+            });
+          } else {
+            // Fallback: copy to clipboard and show share options
+            navigator.clipboard.writeText(url).then(() => {
+              const shareText = `Share this document:\n\n${title}\n${url}\n\nLink copied to clipboard!`;
+              alert(shareText);
+            });
+          }
+        }
+
+        renameDocument() {
+          const titleInput = document.getElementById('document-title');
+          titleInput.focus();
+          titleInput.select();
+        }
+
+        showVersionHistory() {
+          const stats = document.getElementById('document-stats').textContent;
+          const roomName = document.getElementById('room-name').textContent;
+          const userCount = document.getElementById('user-count').textContent;
+          
+          alert(`Document History:\n\nRoom: ${roomName}\nCurrent stats: ${stats}\nActive users: ${userCount}\n\nNote: Full version history coming in future update!`);
+        }
+
+        emailDocument() {
+          const title = document.getElementById('document-title').value || 'Collaborative Document';
+          const url = window.location.href;
+          const content = document.querySelector('#editor .cm-content')?.textContent || '';
+          const preview = content.substring(0, 200) + (content.length > 200 ? '...' : '');
+          
+          const subject = encodeURIComponent(`Collaborative Document: ${title}`);
+          const body = encodeURIComponent(`Hi!\n\nI'd like to share this collaborative document with you:\n\n"${title}"\n\nPreview:\n${preview}\n\nClick here to view and edit: ${url}\n\nBest regards`);
+          
+          window.open(`mailto:?subject=${subject}&body=${body}`);
+        }
+
+        generateUUID() {
+          return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+            const r = Math.random() * 16 | 0;
+            const v = c == 'x' ? r : (r & 0x3 | 0x8);
+            return v.toString(16);
+          });
+        }
+        // Markdown Preview Methods
+        toggleMarkdownPreview() {
+          const container = document.querySelector('.editor-container');
+          const preview = document.getElementById('markdown-preview');
+          
+          if (container.classList.contains('split-view')) {
+            container.classList.remove('split-view');
+            this.isPreviewActive = false;
+            console.log('Markdown preview hidden');
+          } else {
+            container.classList.add('split-view');
+            this.isPreviewActive = true;
+            this.updateMarkdownPreview();
+            console.log('Markdown preview shown');
+          }
+        }
+
+        updateMarkdownPreview() {
+          if (!this.isPreviewActive) return;
+          
+          const view = this.getEditorView();
+          const preview = document.getElementById('markdown-preview');
+          
+          if (view && preview) {
+            const content = view.state.doc.toString();
+            const html = this.markdownToHtml(content);
+            preview.innerHTML = html;
+            console.log('Markdown preview updated');
+          }
+        }
+
+       markdownToHtml(markdown) {
+          return markdown
+            // Headers
+            .replace(/^### (.*$)/gim, '<h3>$1</h3>')
+            .replace(/^## (.*$)/gim, '<h2>$1</h2>')
+            .replace(/^# (.*$)/gim, '<h1>$1</h1>')
+            // Bold
+            .replace(/\*\*(.*)\*\*/gim, '<strong>$1</strong>')
+            // Italic
+            .replace(/\*(.*)\*/gim, '<em>$1</em>')
+            // Underline
+            .replace(/__(.*?)__/gim, '<u>$1</u>')
+            // Strikethrough
+            .replace(/~~(.*?)~~/gim, '<del>$1</del>')
+            // Code
+            .replace(/`(.*?)`/gim, '<code>$1</code>')
+            // Links
+            .replace(/\[([^\]]+)\]\(([^)]+)\)/gim, '<a href="$2" target="_blank">$1</a>')
+            // Line breaks
+            .replace(/\n/gim, '<br>');
+        }
+     
+        // Get the CodeMirror editor view
+    getEditorView() {
+      // This assumes your editor view is stored globally or accessible
+      // You might need to adjust this based on how your app.js sets up the editor
+      return window.editorView || document.querySelector('#editor')?._editorView;
+    }
+
+    selectAll() {
+      const view = this.getEditorView();
+      if (view) {
+        view.dispatch({
+          selection: { anchor: 0, head: view.state.doc.length }
+        });
+        console.log('Selected all text');
+      }
+    }
+
+    deleteSelection() {
+      const view = this.getEditorView();
+      if (view) {
+        const selection = view.state.selection.main;
+        if (!selection.empty) {
+          view.dispatch({
+            changes: { from: selection.from, to: selection.to, insert: '' }
+          });
+          console.log('Deleted selection');
+        } else {
+          // Delete character at cursor if nothing selected
+          const pos = selection.head;
+          if (pos < view.state.doc.length) {
+            view.dispatch({
+              changes: { from: pos, to: pos + 1, insert: '' }
+            });
+            console.log('Deleted character');
+          }
+        }
+      }
+    }
+
+    async copySelection() {
+      const view = this.getEditorView();
+      if (view) {
+        const selection = view.state.selection.main;
+        if (!selection.empty) {
+          const text = view.state.doc.sliceString(selection.from, selection.to);
+          try {
+            await navigator.clipboard.writeText(text);
+            console.log('Copied to clipboard:', text.substring(0, 50) + '...');
+          } catch (err) {
+            console.error('Failed to copy:', err);
+            alert('Copy failed. Browser may not support clipboard access.');
+          }
+        } else {
+          alert('No text selected to copy');
+        }
+      }
+    }
+
+    async cutSelection() {
+      const view = this.getEditorView();
+      if (view) {
+        const selection = view.state.selection.main;
+        if (!selection.empty) {
+          const text = view.state.doc.sliceString(selection.from, selection.to);
+          try {
+            await navigator.clipboard.writeText(text);
+            view.dispatch({
+              changes: { from: selection.from, to: selection.to, insert: '' }
+            });
+            console.log('Cut to clipboard:', text.substring(0, 50) + '...');
+          } catch (err) {
+            console.error('Failed to cut:', err);
+            alert('Cut failed. Browser may not support clipboard access.');
+          }
+        } else {
+          alert('No text selected to cut');
+        }
+      }
+    }
+
+    async pasteText() {
+      const view = this.getEditorView();
+      if (view) {
+        try {
+          const text = await navigator.clipboard.readText();
+          const selection = view.state.selection.main;
+          view.dispatch({
+            changes: { from: selection.from, to: selection.to, insert: text },
+            selection: { anchor: selection.from + text.length }
+          });
+          console.log('Pasted from clipboard:', text.substring(0, 50) + '...');
+        } catch (err) {
+          console.error('Failed to paste:', err);
+          alert('Paste failed. Browser may not support clipboard access or clipboard is empty.');
+        }
+      }
+     }
+      //////////////////
+      showWordCount() {
+      const wordCount = document.getElementById('word-count').textContent;
+      const charCount = document.getElementById('char-count').textContent;
+      const readingTime = document.getElementById('reading-time').textContent;
+      const roomName = document.getElementById('room-name').textContent;
+      
+      alert(`Document Statistics:
+
+        Room: ${roomName}
+        ${wordCount}
+        ${charCount}
+        ${readingTime}
+
+        Tip: Live stats are always visible in the status bar!`);
+        }
+        
+
+        toggleLineNumbers() {
+          // Use the proper CodeMirror extension API instead of manual DOM manipulation
+          if (window.editorLineNumberCompartment && window.editorView) {
+            try {
+              // Get current state
+              const currentlyEnabled = localStorage.getItem('line-numbers-enabled') !== 'false';
+              
+              // Toggle the line numbers using CodeMirror's compartment system
+              window.editorView.dispatch({
+                effects: window.editorLineNumberCompartment.reconfigure(
+                  currentlyEnabled ? [] : window.lineNumbersExtension
+                )
+              });
+              
+              // Update state
+              localStorage.setItem('line-numbers-enabled', (!currentlyEnabled).toString());
+              
+              const statusMessage = currentlyEnabled ? 'Line numbers hidden' : 'Line numbers shown';
+              console.log(statusMessage);
+              
+              // Show brief notification
+              this.showNotification(statusMessage);
+              
+            } catch (error) {
+              console.error('Failed to toggle line numbers:', error);
+              alert('Failed to toggle line numbers. Please try again.');
+            }
+          } else {
+            console.warn('Line number compartment not available. Editor may not be fully initialized.');
+            alert('Editor not ready. Please wait a moment and try again.');
+          }
+        }
+
+        showNotification(message) {
+          // Create a temporary notification element
+          const notification = document.createElement('div');
+          notification.textContent = message;
+          notification.style.cssText = `
+            position: fixed;
+            top: 70px;
+            right: 20px;
+            background: #4caf50;
+            color: white;
+            padding: 12px 20px;
+            border-radius: 4px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+            z-index: 1000;
+            animation: slideIn 0.3s ease;
+          `;
+          
+          document.body.appendChild(notification);
+          
+          // Remove after 2 seconds
+          setTimeout(() => {
+            notification.remove();
+          }, 2000);
+        }
+
+        showNotificationSettings() {
+          const settings = `Notification Settings:
+
+        Current notifications you receive:
+        - User joins/leaves room: Visible in activity log
+        - Document statistics: Live updates in status bar
+        - PromiseGrid messages: Console logging enabled
+
+        Tip: Toggle the activity log with View → Toggle Activity Log
+
+        This is a collaborative editor - most notifications happen in real-time through the interface!`;
+
+          alert(settings);
+        }
+
+        showPreferences() {
+          const roomName = document.getElementById('room-name').textContent;
+          const userName = document.getElementById('name-input').value || 'Anonymous';
+          
+          const preferences = `Preferences:
+
+        Current settings:
+        - Room: ${roomName}
+        - Your name: ${userName}
+        - Editor: CodeMirror 6 with Yjs collaboration
+        - Storage: IndexedDB for offline sync
+        - Features: WASM text processing, PromiseGrid protocol
+
+        To customize:
+        - Change your name in the user settings panel
+        - Adjust browser zoom for font size (Ctrl + / Ctrl -)
+        - Use browser settings for theme preferences
+
+        Advanced theme support coming in future updates!`;
+
+          alert(preferences);
+        }
+
+
+        showAccessibility() {
+          const features = `Accessibility Features:
+
+        Keyboard Shortcuts:
+        - Ctrl+N - New document
+        - Ctrl+B - Bold text
+        - Ctrl+I - Italic text
+        - Ctrl+U - Underline text
+        - Ctrl+F - Find text
+        - Ctrl+P - Print
+        - Ctrl+Z - Undo
+        - Ctrl+Y - Redo
+        - Ctrl+A - Select all
+        - Ctrl+C - Copy
+        - Ctrl+V - Paste
+        - Ctrl+X - Cut
+        - Ctrl+Shift+C - Word count
+        - Esc - Close menus
+
+        Screen Reader Support:
+        - All buttons have titles
+        - Menus are keyboard navigable
+        - Status information is announced
+
+        High Contrast: Available in browser settings
+        Font Scaling: Use browser zoom (Ctrl + / Ctrl -)`;
+
+          alert(features);
+        }
+
+
+        toggleActivityLog() {
+          const logPanel = document.getElementById('user-log');
+          if (logPanel) {
+            const isVisible = logPanel.style.display === 'block';
+            if (isVisible) {
+              logPanel.style.display = 'none';
+              console.log('Activity log toggled: hidden');
+            } else {
+              logPanel.style.display = 'block';
+              logPanel.style.position = 'fixed';
+              logPanel.style.top = '120px';
+              logPanel.style.right = '20px';
+              logPanel.style.width = '280px';
+              logPanel.style.height = '400px';
+              logPanel.style.background = 'white';
+              logPanel.style.border = '1px solid #dadce0';
+              logPanel.style.borderRadius = '8px';
+              logPanel.style.boxShadow = '0 4px 16px rgba(0,0,0,0.15)';
+              logPanel.style.padding = '16px';
+              logPanel.style.overflowY = 'auto';
+              logPanel.style.zIndex = '9999';
+              console.log('Activity log toggled: shown');
+            }
+          }
+        }
+
+
+        // Helper methods
+        getNotificationSettings() {
+          const saved = localStorage.getItem('notification-settings');
+          return saved ? JSON.parse(saved) : {
+            userActivity: true,
+            documentChanges: true,
+            promiseGrid: true
+          };
+        }
+
+/////////////////
+    }
+
+    // Initialize when DOM loads
+    document.addEventListener('DOMContentLoaded', () => {
+      new MenuSystem();
+    });
+  </script>
+  <!-- Load your existing app.js -->
+  <script type="module" src="/src/app.js"></script>
+  
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/service-worker.js')
+        .then(reg => console.log('Service worker registered:', reg.scope))
+        .catch(err => console.warn('Service worker registration failed:', err));
+    }
+  </script>
+</body>
+</html>
+
+---FILE-END filename="/home/stevegt/lab/collab-editor/index.html"---
+
+
+---FILE-START filename="/home/stevegt/lab/collab-editor/src/setup/editorSetup.js"---
+// File: src/setup/editorSetup.js
+import { EditorView } from '@codemirror/view';
+import { EditorState, Compartment } from '@codemirror/state';
+import { yCollab } from 'y-codemirror.next';
+import { remoteCursorPlugin } from '../ui/remoteCursorPlugin.js';
+import { history, undo, redo } from '@codemirror/commands';
+import { keymap } from '@codemirror/view';
+import { lineNumbers } from '@codemirror/view';
+import { markdown } from '@codemirror/lang-markdown';
+
+// Import individual extensions instead of basicSetup to avoid conflicts
+import { highlightSpecialChars, drawSelection, highlightSelectionMatches, keymap as kmExtension } from '@codemirror/view';
+import { foldGutter, indentOnInput, bracketMatching, foldKeymap } from '@codemirror/language';
+import { defaultKeymap, searchKeymap, historyKeymap } from '@codemirror/commands';
+import { searchPanelKeymap } from '@codemirror/search';
+import { autocompletion, completionKeymap, closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
+import { lintKeymap } from '@codemirror/lint';
+
+/**
+ * Creates a custom basic setup without line numbers to avoid conflicts
+ * This replicates basicSetup functionality while excluding line numbers
+ * which are managed separately through a compartment
+ */
+const customBasicSetup = [
+  highlightSpecialChars(),
+  history(),
+  foldGutter(),
+  drawSelection(),
+  EditorState.allowMultipleSelections.of(true),
+  indentOnInput(),
+  bracketMatching(),
+  closeBrackets(),
+  autocompletion(),
+  highlightSelectionMatches(),
+  keymap.of([
+    ...closeBracketsKeymap,
+    ...defaultKeymap,
+    ...searchKeymap,
+    ...historyKeymap,
+    ...foldKeymap,
+    ...completionKeymap,
+    ...lintKeymap,
+    ...searchPanelKeymap
+  ])
+];
+
+/**
+ * Initializes the CodeMirror editor with proper line number compartment management.
+ * Uses individual extensions instead of basicSetup for complete control over line numbers.
+ * 
+ * @param {Y.Doc} ydoc - The Yjs document
+ * @param {WebsocketProvider} provider - The Yjs WebSocket provider
+ * @param {Y.Text} ytext - The shared Yjs text type
+ * @param {awareness} awareness - Awareness instance for cursors, users
+ * @returns {EditorView} - The initialized CodeMirror editor view
+ */
+export function setupEditor(ydoc, provider, ytext, awareness) {
+  const editorElement = document.querySelector('#editor');
+
+  // Create compartment for line numbers (allows dynamic reconfiguration)
+  const lineNumberCompartment = new Compartment();
+  
+  // Check if line numbers should be enabled (default: true)
+  const lineNumbersEnabled = localStorage.getItem('line-numbers-enabled') !== 'false';
+  
+  // Create line numbers extension
+  const lineNumbersExtension = lineNumbers({
+    domEventHandlers: {
+      // Optional: Handle click events on line numbers
+      mousedown: (view, line, event) => {
+        // You could implement line selection here if needed
+        console.log('Line number clicked:', line.from);
+        return false; // Don't prevent default behavior
+      }
+    }
+  });
+
+  const state = EditorState.create({
+    doc: '',
+    extensions: [
+      // Use custom basic setup that excludes line numbers
+      customBasicSetup,
+      markdown(),
+      // Custom keybindings for undo/redo
+      keymap.of([
+        { key: "Ctrl-z", run: undo },
+        { key: "Ctrl-y", run: redo },
+        { key: "Ctrl-Shift-z", run: redo }
+      ]),
+      // Use compartment to manage line numbers exclusively
+      lineNumberCompartment.of(lineNumbersEnabled ? lineNumbersExtension : []),
+      yCollab(ytext, awareness, { clientID: ydoc.clientID }),
+      ...remoteCursorPlugin(awareness, ydoc.clientID)
+    ]
+  });
+
+  const view = new EditorView({
+    state,
+    parent: editorElement
+  });
+
+  // Make compartment and extension globally available for menu system
+  window.editorLineNumberCompartment = lineNumberCompartment;
+  window.lineNumbersExtension = lineNumbersExtension;
+  window.editorView = view;
+
+  // Log setup completion
+  console.log('CodeMirror editor initialized with exclusive line number control');
+  console.log('Line numbers initially:', lineNumbersEnabled ? 'enabled' : 'disabled');
+  console.log('Using custom basic setup to avoid extension conflicts');
+
+  return view;
+}
+
+---FILE-END filename="/home/stevegt/lab/collab-editor/src/setup/editorSetup.js"---
+
+
+---FILE-START filename="/home/stevegt/lab/collab-editor/style.css"---
+/* Collaborative Editor Styles */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  display: flex;
+  flex-direction: column;
+  background: #f8f9fa;
+}
+
+/* Menu Bar Styles */
+.menu-bar {
+  background: white;
+  border-bottom: 1px solid #dadce0;
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+  position: sticky;
+  top: 0;
+  z-index: 1000;
+}
+
+.document-title {
+  font-size: 18px;
+  font-weight: 400;
+  color: #202124;
+  margin-right: 24px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  border-radius: 4px;
+  min-width: 200px;
+}
+
+.document-title:hover {
+  background: #f1f3f4;
+}
+
+.document-title:focus {
+  outline: 2px solid #1a73e8;
+  background: white;
+}
+
+.menu-items {
+  display: flex;
+  gap: 0;
+}
+
+.menu-item {
+  position: relative;
+  display: inline-block;
+}
+
+.menu-button {
+  background: none;
+  border: none;
+  padding: 8px 12px;
+  font-size: 14px;
+  color: #3c4043;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background-color 0.2s;
+}
+
+.menu-button:hover {
+  background: #f1f3f4;
+}
+
+.menu-button.active {
+  background: #e8f0fe;
+  color: #1a73e8;
+}
+
+/* Dropdown Menu Styles */
+.dropdown-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  background: white;
+  border: 1px solid #dadce0;
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.15);
+  min-width: 240px;
+  padding: 8px 0;
+  display: none;
+  z-index: 1001;
+}
+
+.dropdown-menu.show {
+  display: block;
+}
+
+.menu-section {
+  border-bottom: 1px solid #e8eaed;
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+}
+
+.menu-section:last-child {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.dropdown-item {
+  display: flex;
+  align-items: center;
+  padding: 8px 16px;
+  font-size: 14px;
+  color: #3c4043;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 0.2s;
+}
+
+.dropdown-item:hover {
+  background: #f1f3f4;
+}
+
+.dropdown-item.disabled {
+  color: #9aa0a6;
+  cursor: not-allowed;
+}
+
+.dropdown-item.disabled:hover {
+  background: transparent;
+}
+
+.keyboard-shortcut {
+  margin-left: auto;
+  font-size: 12px;
+  color: #5f6368;
+}
+
+/* Toolbar Styles */
+.toolbar {
+  background: white;
+  border-bottom: 1px solid #dadce0;
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-button {
+  background: none;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 14px;
+  color: #3c4043;
+  cursor: pointer;
+  transition: all 0.2s;
+  min-width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.toolbar-button:hover {
+  background: #f1f3f4;
+  border-color: #5f6368;
+}
+
+.toolbar-button.active {
+  background: #e8f0fe;
+  border-color: #1a73e8;
+  color: #1a73e8;
+}
+
+.toolbar-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.toolbar-button:disabled:hover {
+  background: none;
+  border-color: #dadce0;
+}
+
+.search-box {
+  padding: 6px 8px;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  font-size: 14px;
+  min-width: 200px;
+}
+
+.search-box:focus {
+  outline: 2px solid #1a73e8;
+  border-color: #1a73e8;
+}
+
+/* User Settings Panel */
+.user-settings {
+  background: white;
+  padding: 8px 16px;
+  border-bottom: 1px solid #dadce0;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-size: 14px;
+}
+
+.user-settings input[type="text"] {
+  padding: 4px 8px;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  font-size: 14px;
+}
+
+.user-settings input[type="color"] {
+  width: 32px;
+  height: 24px;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+/* Status Bar */
+.status-bar {
+  background: #f8f9fa;
+  border-top: 1px solid #dadce0;
+  padding: 4px 16px;
+  font-size: 12px;
+  color: #5f6368;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.status-group {
+  display: flex;
+  gap: 16px;
+}
+
+.user-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Editor Container and Layout */
+.editor-container {
+  flex: 1;
+  display: block;
+  height: 100%;
+}
+
+.editor-container.split-view {
+  display: flex;
+}
+
+.editor-container.split-view #editor {
+  width: 50%;
+}
+
+.editor-container.split-view .markdown-preview {
+  display: block;
+}
+
+/* Editor Styles */
+#editor {
+  flex: 1;
+  background: white;
+  margin: 0;
+  overflow: auto;
+  border: none;
+  height: 100%;
+}
+
+.cm-editor {
+  height: 100%;
+}
+
+.cm-content {
+  padding: 24px 96px;
+  min-height: 100%;
+  max-width: 816px;
+  margin: 0 auto;
+  line-height: 1.6;
+}
+
+.cm-focused {
+  outline: none;
+}
+
+/* 
+ * FIXED: Improved Line Number Gutter Styles 
+ * These styles work exclusively with the compartment-managed line numbers
+ * and avoid conflicts with any other line number implementations
+ */
+.cm-gutters {
+  background: #f8f9fa;
+  border-right: 1px solid #dadce0;
+  font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+  font-size: 12px;
+  color: #5f6368;
+  padding-right: 8px;
+  user-select: none;
+  min-width: 40px; /* Ensure minimum width even when line numbers are hidden */
+}
+
+.cm-lineNumbers {
+  min-width: 32px; /* Consistent width for line numbers */
+}
+
+.cm-lineNumbers .cm-gutterElement {
+  padding: 0 8px 0 4px;
+  text-align: right;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums; /* Ensure consistent number spacing */
+}
+
+/* When line numbers are disabled, hide the gutter completely */
+.cm-editor:not(:has(.cm-lineNumbers)) .cm-gutters {
+  display: none;
+}
+
+/* Adjust content margin dynamically based on line number visibility */
+.cm-editor:has(.cm-lineNumbers) .cm-content {
+  margin-left: 0; /* Let CodeMirror handle the spacing when line numbers are present */
+}
+
+.cm-editor:not(:has(.cm-lineNumbers)) .cm-content {
+  padding-left: 24px; /* Add padding when line numbers are hidden */
+}
+
+/* Hover effect for line numbers */
+.cm-lineNumbers .cm-gutterElement:hover {
+  background: rgba(26, 115, 232, 0.1);
+  cursor: pointer;
+}
+
+/* Active line number highlighting */
+.cm-lineNumbers .cm-gutterElement.cm-activeLineGutter {
+  background: rgba(26, 115, 232, 0.15);
+  color: #1a73e8;
+  font-weight: 500;
+}
+
+/* Markdown Preview Styles */
+.markdown-preview {
+  display: none;
+  width: 50%;
+  padding: 20px;
+  border-left: 1px solid #e0e0e0;
+  background: white;
+  overflow-y: auto;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  line-height: 1.6;
+  height: 100%;
+}
+
+.markdown-preview h1, .markdown-preview h2, .markdown-preview h3 {
+  color: #333;
+  margin-top: 1.5em;
+  margin-bottom: 0.5em;
+}
+
+.markdown-preview h1 { 
+  border-bottom: 2px solid #eee; 
+  padding-bottom: 0.3em; 
+}
+
+.markdown-preview h2 { 
+  border-bottom: 1px solid #eee; 
+  padding-bottom: 0.2em; 
+}
+
+.markdown-preview p { 
+  margin-bottom: 1em; 
+}
+
+.markdown-preview ul, .markdown-preview ol {
+  padding-left: 2em;
+  margin-bottom: 1em;
+}
+
+.markdown-preview code {
+  background: #f5f5f5;
+  padding: 0.2em 0.4em;
+  border-radius: 3px;
+  font-family: 'Monaco', 'Consolas', monospace;
+}
+
+.markdown-preview pre {
+  background: #f8f8f8;
+  padding: 1em;
+  border-radius: 5px;
+  overflow-x: auto;
+}
+
+.markdown-preview pre code {
+  background: none;
+  padding: 0;
+}
+
+.markdown-preview blockquote {
+  border-left: 4px solid #ddd;
+  margin: 0;
+  padding-left: 1em;
+  color: #666;
+}
+
+.markdown-preview a {
+  color: #0066cc;
+  text-decoration: none;
+}
+
+.markdown-preview a:hover {
+  text-decoration: underline;
+}
+
+.markdown-preview table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1em;
+}
+
+.markdown-preview th, .markdown-preview td {
+  border: 1px solid #ddd;
+  padding: 0.5em;
+  text-align: left;
+}
+
+.markdown-preview th {
+  background: #f5f5f5;
+  font-weight: bold;
+}
+
+/* User Activity Log */
+#user-log {
+  position: fixed !important;
+  right: 20px !important;
+  top: 120px !important;
+  width: 280px !important;
+  height: 400px !important;
+  background: white !important;
+  border: 1px solid #dadce0 !important;
+  border-radius: 8px !important;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.15) !important;
+  padding: 16px !important;
+  overflow-y: auto !important;
+  z-index: 9999 !important;
+  display: none !important;
+}
+
+#user-log.show {
+  display: block !important;
+}
+
+#user-log h3 {
+  margin-top: 0 !important;
+  margin-bottom: 12px !important;
+  color: #333 !important;
+  font-size: 16px !important;
+}
+
+/* Offline Banner */
+.offline-banner {
+  background: #fdd835;
+  color: #000;
+  text-align: center;
+  padding: 8px;
+  font-weight: 500;
+  position: fixed;
+  top: 0;
+  width: 100%;
+  z-index: 2000;
+}
+
+/* Notification styles */
+.notification {
+  position: fixed;
+  top: 70px;
+  right: 20px;
+  background: #4caf50;  
+  color: white;
+  padding: 12px 20px;
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+  z-index: 1000;
+  animation: slideIn 0.3s ease;
+}
+
+@keyframes slideIn {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+/* Search highlighting */
+.search-highlight {
+  background-color: #fff176 !important;
+  color: #000 !important;
+  border-radius: 2px;
+}
+
+/* Utility Classes */
+.hidden {
+  display: none !important;
+}
+
+.user {
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: #000;
+  margin-right: 4px;
+}
+
+.loading {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+/* Line Number Toggle Animations */
+.cm-gutters {
+  transition: opacity 0.2s ease, width 0.2s ease;
+}
+
+.cm-editor.line-numbers-hiding .cm-gutters {
+  opacity: 0;
+  width: 0;
+}
+
+.cm-editor.line-numbers-showing .cm-gutters {
+  opacity: 1;
+}
+
+/* Responsive Design */
+@media (max-width: 768px) {
+  .cm-content {
+    padding: 16px 24px;
+  }
+  
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  
+  .toolbar-group {
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+  
+  .search-box {
+    min-width: 150px;
+  }
+  
+  #user-log {
+    width: 100% !important;
+    top: 160px !important;
+    height: calc(100vh - 160px) !important;
+  }
+  
+  /* On mobile, adjust line number gutter size */
+  .cm-lineNumbers {
+    min-width: 24px;
+  }
+  
+  .cm-lineNumbers .cm-gutterElement {
+    padding: 0 4px 0 2px;
+    font-size: 11px;
+  }
+}
+
+---FILE-END filename="/home/stevegt/lab/collab-editor/style.css"---
+
+<references>
+[1] https://www.npmjs.com/package/@uiw/codemirror-extensions-line-numbers-relative
+[2] https://discuss.codemirror.net/t/programmatically-change-current-line-number-cm-6/4011
+[3] https://discuss.codemirror.net/t/line-numbers-extension-not-updating-on-reconfigure/3112
+[4] https://discuss.codemirror.net/t/implementing-a-firstlinenumber-option-in-cm6/4849
+[5] https://discuss.codemirror.net/t/toggling-extensions/4667
+[6] https://discourse.jupyter.org/t/how-to-set-codemirror-mode-for-individual-editor/22026
+[7] https://discuss.codemirror.net/t/relative-vim-style-line-numbers/2855
+[8] http://blog.pamelafox.org/2022/07/line-highlighting-extension-for-code.html
+[9] https://discuss.codemirror.net/t/codemirror-6-offset-line-numbers/2675
+[10] https://discuss.codemirror.net/t/codemirror-empty-changes-array/7980
+[11] https://codemirror.net/examples/gutter/
+[12] https://discuss.codemirror.net/t/how-to-refresh-gutters/4315
+[13] https://discuss.codemirror.net/t/update-compartment-from-viewupdate/7650
+[14] https://discuss.codemirror.net/t/how-to-dispatch-toggle-show-hide-line-numbers/9379
+</references>
